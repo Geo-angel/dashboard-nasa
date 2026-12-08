@@ -1,8 +1,4 @@
-import json
-import os
-import re
 from datetime import date, timedelta
-from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
@@ -11,16 +7,32 @@ import streamlit as st
 
 GRIS = "#B9C3D1"
 AZUL = "#1C4C9A"
-ARCHIVO = Path(__file__).parent / "respuesta.json"
+NARANJA = "#E69F00"
+CIELO = "#56B4E9"
+VERDE = "#009E73"
+AZUL_OSCURO = "#0072B2"
+
 URL = "https://api.nasa.gov/neo/rest/v1/feed"
+INICIO = date(2026, 9, 1)
+SEMANAS = 8
+KM_LUNA = 384_400
+CLASES = ["< 50 m", "50–100 m", "100–200 m", "200–500 m", "> 500 m"]
 
 st.set_page_config(page_title="Asteroides cercanos a la Tierra", page_icon="☄️", layout="wide")
 
 
-def aplanar(datos: dict) -> pd.DataFrame:
+def leer_token():
+    try:
+        token = str(st.secrets["mi_token"]).strip()
+    except Exception:
+        return None
+    return token or None
+
+
+def aplanar(asteroides_por_dia):
     filas = []
-    for fecha, asteroides in datos["near_earth_objects"].items():
-        for a in asteroides:
+    for fecha, lista in asteroides_por_dia.items():
+        for a in lista:
             ap = a["close_approach_data"][0]
             filas.append(
                 {
@@ -34,159 +46,160 @@ def aplanar(datos: dict) -> pd.DataFrame:
                     / 2,
                     "velocidad_kms": ap["relative_velocity"]["kilometers_per_second"],
                     "distancia_km": ap["miss_distance"]["kilometers"],
-                    "magnitud": a["absolute_magnitude_h"],
                     "peligroso": a["is_potentially_hazardous_asteroid"],
-                    "jpl": a["nasa_jpl_url"],
                 }
             )
     df = pd.DataFrame(filas)
-    for c in ["diametro_m", "velocidad_kms", "distancia_km", "magnitud"]:
+    if df.empty:
+        return df
+    for c in ["diametro_m", "velocidad_kms", "distancia_km"]:
         df[c] = pd.to_numeric(df[c], errors="coerce")
     df["fecha"] = pd.to_datetime(df["fecha"], errors="coerce")
     df = df.dropna().drop_duplicates(subset=["id", "fecha"]).reset_index(drop=True)
-    df["distancia_lunar"] = df["distancia_km"] / 384_400
+    df["distancia_lunar"] = df["distancia_km"] / KM_LUNA
     df["tipo"] = df["peligroso"].map({True: "Potencialmente peligroso", False: "No peligroso"})
+    df["tamano"] = pd.cut(
+        df["diametro_m"], bins=[0, 50, 100, 200, 500, float("inf")], labels=CLASES, right=False
+    ).astype(str)
     return df
 
 
-@st.cache_data(show_spinner="Leyendo respuesta.json…")
-def cargar_archivo() -> pd.DataFrame:
-    with open(ARCHIVO, encoding="utf-8") as f:
-        return aplanar(json.load(f))
-
-
-@st.cache_data(show_spinner="Consultando la API de la NASA…", ttl=3600)
-def cargar_api(token: str, inicio: date, semanas: int) -> pd.DataFrame:
-    combinado = {"near_earth_objects": {}}
+@st.cache_data(ttl=3600, show_spinner="Consultando la API de la NASA…")
+def consultar(_token, inicio, semanas):
+    por_dia = {}
     for i in range(semanas):
         ini = inicio + timedelta(days=7 * i)
         fin = ini + timedelta(days=6)
-        r = requests.get(
-            URL,
-            params={"start_date": ini.isoformat(), "end_date": fin.isoformat(), "api_key": token},
-            timeout=30,
-        )
+        try:
+            r = requests.get(
+                URL,
+                params={"start_date": ini.isoformat(), "end_date": fin.isoformat(), "api_key": _token},
+                timeout=30,
+            )
+        except requests.RequestException as e:
+            raise RuntimeError(f"No hubo conexión con la API de la NASA ({type(e).__name__}).")
         if r.status_code in (401, 403):
-            raise ValueError("La NASA rechazó la llave (401/403).")
+            raise RuntimeError("La NASA rechazó la llave (error 401/403). Revisa el token en Secrets.")
         if r.status_code == 429:
-            raise ValueError("Superaste el límite de la API (2,000 por hora).")
+            raise RuntimeError("Se agotó el límite de la API (2,000 consultas por hora). Intenta más tarde.")
         if r.status_code != 200:
-            raise ValueError(f"La API respondió con código {r.status_code}.")
+            raise RuntimeError(f"La API respondió con el código {r.status_code}.")
         if "json" not in r.headers.get("Content-Type", "").lower():
-            raise ValueError("La respuesta no es JSON.")
-        combinado["near_earth_objects"].update(r.json()["near_earth_objects"])
-    return aplanar(combinado)
+            raise RuntimeError("La API no devolvió JSON.")
+        try:
+            por_dia.update(r.json()["near_earth_objects"])
+        except (ValueError, KeyError):
+            raise RuntimeError("La respuesta de la API no tiene el formato esperado.")
+    df = aplanar(por_dia)
+    if df.empty:
+        raise RuntimeError("La API no devolvió asteroides para este periodo.")
+    return df
 
 
-def obtener_token() -> str:
-    try:
-        t = st.secrets.get("NASA_API_KEY", "")
-    except Exception:
-        t = ""
-    return (t or os.environ.get("NASA_API_KEY", "")).strip()
+def mostrar(fig, x_titulo, y_titulo, titulo, leyenda=False):
+    fig.update_layout(
+        template="plotly_white",
+        title=dict(text=titulo, font=dict(size=15)),
+        xaxis_title=x_titulo,
+        yaxis_title=y_titulo,
+        showlegend=leyenda,
+        legend=dict(orientation="h", y=-0.25, title=None),
+        margin=dict(t=60, b=40, l=10, r=10),
+    )
+    st.plotly_chart(fig, width="stretch", theme=None)
 
 
-st.sidebar.title("☄️ Filtros")
-fuente = st.sidebar.radio("Fuente de datos", ["Archivo guardado (respuesta.json)", "API de la NASA en vivo"])
+token = leer_token()
+if token is None:
+    st.error("Falta el token de la NASA. Agrégalo como `mi_token` en `.streamlit/secrets.toml` (local) o en Secrets (Streamlit Cloud).")
+    st.stop()
+if len(token) != 40 or not token.isalnum():
+    st.error("El token de la NASA no tiene el formato esperado (40 letras y números). Revisa `mi_token`.")
+    st.stop()
 
-if fuente.startswith("Archivo"):
-    df = cargar_archivo()
-else:
-    token = obtener_token() or st.sidebar.text_input("Llave de la NASA", type="password")
-    inicio = st.sidebar.date_input("Fecha de inicio", date.today() - timedelta(days=28))
-    semanas = st.sidebar.slider("Semanas a consultar", 1, 8, 4)
-    if not token:
-        st.info("Escribe tu llave en la barra lateral o defínela en `.streamlit/secrets.toml`.")
-        st.stop()
-    if len(token) != 40 or not token.isalnum():
-        st.error("La llave de la NASA debe tener 40 letras y números.")
-        st.stop()
-    try:
-        df = cargar_api(token, inicio, semanas)
-    except ValueError as e:
-        st.error(str(e))
-        st.stop()
-    except requests.RequestException as e:
-        st.error(f"Error de conexión ({type(e).__name__}).")
-        st.stop()
-
-fmin, fmax = df["fecha"].min().date(), df["fecha"].max().date()
-rango = st.sidebar.date_input("Rango de fechas", (fmin, fmax), min_value=fmin, max_value=fmax)
-if isinstance(rango, tuple) and len(rango) == 2:
-    df = df[(df["fecha"].dt.date >= rango[0]) & (df["fecha"].dt.date <= rango[1])]
-
-tipos = st.sidebar.multiselect(
-    "Tipo", ["No peligroso", "Potencialmente peligroso"], default=["No peligroso", "Potencialmente peligroso"]
-)
-df = df[df["tipo"].isin(tipos)]
-
-dmax = float(df["diametro_m"].max()) if len(df) else 1.0
-dmin_sel, dmax_sel = st.sidebar.slider("Diámetro (m)", 0.0, dmax, (0.0, dmax))
-df = df[(df["diametro_m"] >= dmin_sel) & (df["diametro_m"] <= dmax_sel)]
+try:
+    datos = consultar(token, INICIO, SEMANAS)
+except RuntimeError as e:
+    st.error(str(e))
+    st.stop()
 
 st.title("Asteroides cercanos a la Tierra")
-st.caption("Fuente: NASA NeoWs (api.nasa.gov) · Práctica 12 · Herramientas de Visualización · UPQ")
+st.caption("Fuente: NASA NeoWs (api.nasa.gov) · Herramientas de Visualización · UPQ")
+
+st.sidebar.header("Filtros")
+fmin, fmax = datos["fecha"].min().date(), datos["fecha"].max().date()
+rango = st.sidebar.date_input("Rango de fechas", value=(fmin, fmax), min_value=fmin, max_value=fmax)
+if not (isinstance(rango, (tuple, list)) and len(rango) == 2):
+    st.info("Elige también la fecha final del rango.")
+    st.stop()
+tamanos = st.sidebar.multiselect("Tamaño del asteroide", CLASES, default=CLASES)
+tipo = st.sidebar.radio("Tipo", ["Todos", "Solo potencialmente peligrosos", "Solo no peligrosos"])
+
+df = datos[(datos["fecha"].dt.date >= rango[0]) & (datos["fecha"].dt.date <= rango[1])]
+df = df[df["tamano"].isin(tamanos)]
+if tipo == "Solo potencialmente peligrosos":
+    df = df[df["peligroso"]]
+elif tipo == "Solo no peligrosos":
+    df = df[~df["peligroso"]]
 
 if df.empty:
-    st.warning("Ningún asteroide cumple con los filtros seleccionados.")
+    st.warning("No hay asteroides con los filtros elegidos. Amplía el rango de fechas o los tamaños.")
     st.stop()
 
 k1, k2, k3, k4 = st.columns(4)
 k1.metric("Asteroides", f"{len(df):,}")
-k2.metric("Potencialmente peligrosos", f"{int(df['peligroso'].sum()):,}")
+k2.metric("Potencialmente peligrosos", f"{int(df['peligroso'].sum()):,} ({df['peligroso'].mean():.0%})")
 k3.metric("Diámetro mediano", f"{df['diametro_m'].median():.0f} m")
-k4.metric("Paso más cercano", f"{df['distancia_lunar'].min():.1f} distancias a la Luna")
-
-COLORES = {"No peligroso": GRIS, "Potencialmente peligroso": AZUL}
+k4.metric("Paso más cercano (distancias a la Luna)", f"{df['distancia_lunar'].min():.1f}")
 
 c1, c2 = st.columns(2)
+c3, c4 = st.columns(2)
+
 with c1:
-    st.subheader("La mayoría mide menos de 200 m")
-    f = px.histogram(df, x="diametro_m", nbins=40, log_y=True, color_discrete_sequence=[AZUL],
-                     labels={"diametro_m": "Diámetro estimado (m)", "count": "Asteroides (escala log)"})
-    f.add_vline(x=df["diametro_m"].median(), line_dash="dash", line_color="gray",
-                annotation_text=f"mediana {df['diametro_m'].median():.0f} m")
-    f.update_layout(yaxis_title="Asteroides (escala log)", bargap=0.05)
-    st.plotly_chart(f, width="stretch")
+    med = df["diametro_m"].median()
+    mayor = df["diametro_m"].max()
+    fig = px.histogram(df, x="diametro_m", nbins=40, log_y=True, color_discrete_sequence=[AZUL])
+    fig.add_vline(x=med, line_dash="dash", line_color=NARANJA, annotation_text=f"mediana {med:.0f} m")
+    mostrar(fig, "Diámetro estimado (m)", "Asteroides (escala log)",
+            f"La mitad mide menos de {med:.0f} m; el mayor, {mayor:,.0f} m")
 
 with c2:
-    st.subheader("Los peligrosos son más grandes")
-    f = px.box(df, x="tipo", y="diametro_m", color="tipo", log_y=True, color_discrete_map=COLORES,
-               labels={"diametro_m": "Diámetro (m, escala log)", "tipo": ""}, points="outliers")
-    f.update_layout(showlegend=False)
-    st.plotly_chart(f, width="stretch")
+    por_tipo = df.groupby("tipo")["diametro_m"].median()
+    if len(por_tipo) == 2:
+        razon = por_tipo["Potencialmente peligroso"] / por_tipo["No peligroso"]
+        titulo = (f"Los peligrosos miden {razon:.1f} veces más que el resto"
+                  if razon >= 1 else f"Los peligrosos miden menos que el resto ({razon:.1f} veces)")
+    else:
+        titulo = f"Solo hay asteroides «{por_tipo.index[0].lower()}» con estos filtros"
+    fig = px.box(df, x="tipo", y="diametro_m", color="tipo", log_y=True,
+                 color_discrete_map={"No peligroso": GRIS, "Potencialmente peligroso": AZUL})
+    mostrar(fig, "Tipo de asteroide", "Diámetro estimado (m, escala log)", titulo)
 
-c3, c4 = st.columns(2)
 with c3:
-    st.subheader("Cercanía y velocidad casi no se relacionan")
-    r = df["distancia_lunar"].corr(df["velocidad_kms"])
-    f = px.scatter(df, x="distancia_lunar", y="velocidad_kms", color="tipo", color_discrete_map=COLORES,
-                   hover_data=["nombre", "fecha"], opacity=0.75,
-                   labels={"distancia_lunar": "Distancia (veces la distancia Tierra-Luna)",
-                           "velocidad_kms": "Velocidad (km/s)", "tipo": ""})
-    f.update_layout(legend=dict(orientation="h", y=-0.25))
-    st.plotly_chart(f, width="stretch")
-    st.caption(f"Correlación de Pearson: r = {r:.2f}")
+    if len(df) > 2 and df["velocidad_kms"].nunique() > 1 and df["distancia_lunar"].nunique() > 1:
+        r = df["distancia_lunar"].corr(df["velocidad_kms"])
+        fuerza = "débil" if abs(r) < 0.3 else "moderada" if abs(r) < 0.6 else "fuerte"
+        titulo = f"Distancia y velocidad: relación {fuerza} (r = {r:.2f})"
+    else:
+        titulo = "Pocos datos para medir la relación entre distancia y velocidad"
+    fig = px.scatter(df, x="distancia_lunar", y="velocidad_kms", color="tipo", opacity=0.75,
+                     hover_data=["nombre", "fecha"],
+                     color_discrete_map={"No peligroso": GRIS, "Potencialmente peligroso": AZUL})
+    mostrar(fig, "Distancia de paso (× distancia Tierra–Luna)", "Velocidad relativa (km/s)", titulo, leyenda=True)
 
 with c4:
-    st.subheader("Cuántos asteroides pasan por día")
-    por_dia = df.groupby("fecha").size().reset_index(name="asteroides")
-    f = px.line(por_dia, x="fecha", y="asteroides", markers=True, color_discrete_sequence=[AZUL],
-                labels={"fecha": "Fecha", "asteroides": "Asteroides por día"})
+    dias = pd.date_range(rango[0], rango[1])
+    por_dia = df.groupby("fecha").size().reindex(dias, fill_value=0).rename_axis("fecha").reset_index(name="asteroides")
     pico = por_dia.loc[por_dia["asteroides"].idxmax()]
-    f.add_annotation(x=pico["fecha"], y=pico["asteroides"], text=f"pico: {int(pico['asteroides'])}", showarrow=True)
-    st.plotly_chart(f, width="stretch")
+    fig = px.line(por_dia, x="fecha", y="asteroides", markers=True, color_discrete_sequence=[AZUL])
+    fig.add_annotation(x=pico["fecha"], y=pico["asteroides"], text=f"pico: {int(pico['asteroides'])}",
+                       showarrow=True, arrowhead=2, ay=-30)
+    mostrar(fig, "Fecha del paso", "Asteroides por día",
+            f"Pasan de {int(por_dia['asteroides'].min())} a {int(pico['asteroides'])} asteroides por día")
 
-st.subheader("Datos")
-st.dataframe(
-    df[["fecha", "nombre", "tipo", "diametro_m", "velocidad_kms", "distancia_lunar", "jpl"]]
-    .sort_values("distancia_lunar").rename(columns={"jpl": "Ficha JPL"}),
-    width="stretch", hide_index=True,
-    column_config={
-        "Ficha JPL": st.column_config.LinkColumn(display_text="ver"),
-        "diametro_m": st.column_config.NumberColumn("Diámetro (m)", format="%.0f"),
-        "velocidad_kms": st.column_config.NumberColumn("Velocidad (km/s)", format="%.1f"),
-        "distancia_lunar": st.column_config.NumberColumn("Distancia (× Luna)", format="%.1f"),
-    },
-)
-st.download_button("Descargar datos filtrados (CSV)", df.to_csv(index=False).encode("utf-8"), "asteroides.csv", "text/csv")
+with st.expander("Ver datos"):
+    st.dataframe(
+        df[["fecha", "nombre", "tipo", "tamano", "diametro_m", "velocidad_kms", "distancia_lunar"]]
+        .sort_values("distancia_lunar"),
+        width="stretch", hide_index=True,
+    )
