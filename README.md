@@ -1,14 +1,10 @@
-# Dashboard · Asteroides cercanos a la Tierra (NASA NeoWs)
+# Tablero · Asteroides cercanos a la Tierra (NASA NeoWs)
 
-Evidencia EP.03.01 · Herramientas de Visualización · UPQ  
-Transformación de la API de la práctica 12 (NASA NeoWs) a un dashboard con Streamlit.
+Evaluación de Herramientas de Visualización · UPQ.
 
 ## Ejecutar
 
-```bash
 pip install -r requirements.txt
 streamlit run app.py
-```
 
-Por defecto lee `respuesta.json` (datos del 1 sep al 26 oct 2026), así que no necesita llave.
-
+Necesita una llave gratuita de https://api.nasa.gov. Copia `secrets.toml.ejemplo` a `.streamlit/secrets.toml` y pon tu llave en `mi_token`. Ese archivo no se sube al repositorio.
